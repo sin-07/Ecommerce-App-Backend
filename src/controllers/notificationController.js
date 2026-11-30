@@ -1,4 +1,5 @@
 import { Notification } from '../models/Notification.js';
+import { notifyUsersByRoles } from '../services/pushNotificationService.js';
 import { success } from '../utils/apiResponse.js';
 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
@@ -99,4 +100,50 @@ export const createInAppNotification = async ({ recipient, title, message, type,
     console.error('[InApp Notification Error]:', err.message);
     return null;
   }
+};
+
+const VALID_BROADCAST_TYPES = ['offer', 'delivery', 'order', 'payment', 'stock', 'system'];
+
+export const broadcastNotification = async (req, res) => {
+  const {
+    title,
+    message,
+    type = 'offer',
+    category = null,
+    productId = null,
+    targetRole = 'buyer'
+  } = req.body;
+
+  const cleanTitle = String(title || '').trim();
+  const cleanMessage = String(message || '').trim();
+  const cleanType = VALID_BROADCAST_TYPES.includes(type) ? type : 'offer';
+
+  if (!cleanTitle || !cleanMessage) {
+    return res.status(400).json({
+      success: false,
+      message: 'Notification title and message are required.'
+    });
+  }
+
+  const roles =
+    targetRole === 'all'
+      ? ['buyer', 'seller', 'admin']
+      : targetRole === 'seller'
+      ? ['seller']
+      : ['buyer'];
+
+  const screen = productId ? 'ProductDetails' : category ? 'Catalog' : 'Home';
+  const result = await notifyUsersByRoles({
+    roles,
+    title: cleanTitle,
+    message: cleanMessage,
+    type: cleanType,
+    metadata: {
+      productId: productId ? String(productId) : null,
+      category: category ? String(category).trim() : null,
+      screen
+    }
+  });
+
+  return success(res, result, 'Notification broadcast sent successfully');
 };

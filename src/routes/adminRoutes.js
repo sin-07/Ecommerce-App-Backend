@@ -7,6 +7,7 @@ import {
   updateProductStatus,
   updateUserStatus
 } from '../controllers/adminController.js';
+import { broadcastNotification } from '../controllers/notificationController.js';
 import { createProduct, deleteProduct, updateProduct } from '../controllers/productController.js';
 import { protect, restrictTo } from '../middleware/authMiddleware.js';
 import { upload } from '../middleware/uploadMiddleware.js';
@@ -26,5 +27,6 @@ router.patch('/products/:id/status', updateProductStatus);
 router.post('/products', upload.single('image'), validate(validateCreateProduct), createProduct);
 router.put('/products/:id', upload.single('image'), validate(validateUpdateProduct), updateProduct);
 router.delete('/products/:id', deleteProduct);
+router.post('/notifications/broadcast', broadcastNotification);
 
 export default router;

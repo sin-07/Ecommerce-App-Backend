@@ -3,11 +3,17 @@ import { Cart } from '../models/Cart.js';
 import { Order } from '../models/Order.js';
 import { Product } from '../models/Product.js';
 import { User } from '../models/User.js';
-import { createInAppNotification } from './notificationController.js';
-import { sendPushToUsers } from '../services/pushNotificationService.js';
+import {
+  notifyUsersAndSave,
+  notifyUsersByRoles
+} from '../services/pushNotificationService.js';
 import { sendOrderEmailNotification, sendAdminNewOrderNotification } from '../services/emailService.js';
 import { sendBuyerOrderWhatsApp, sendAdminNewOrderWhatsApp, sendOrderStatusUpdateWhatsApp } from '../services/whatsappService.js';
 import { paginated, success } from '../utils/apiResponse.js';
+import {
+  calculateDeliveryFee,
+  recalculateDeliveryFeeAfterCancellation
+} from '../utils/deliveryFee.js';
 
 const round2 = (value) => Math.round(Number(value || 0) * 100) / 100;
 
@@ -185,7 +191,7 @@ export const placeOrder = async (req, res) => {
 
     const orderItems = await mapCartToOrderItems(cart.items, session);
     const subtotal = round2(orderItems.reduce((sum, item) => sum + item.lineTotal, 0));
-    const deliveryFee = Number(req.body.deliveryFee || 0);
+    const deliveryFee = calculateDeliveryFee(orderItems, subtotal);
     const discount = Number(req.body.discount || 0);
     const totalAmount = round2(subtotal + deliveryFee - discount);
 
@@ -223,14 +229,40 @@ export const placeOrder = async (req, res) => {
 
     await session.commitTransaction();
     const sellerIds = [...new Set(orderItems.map((item) => String(item.seller)).filter(Boolean))];
+    const shortId = String(order._id).slice(-6).toUpperCase();
+    const totalStr = `₹${Number(order.totalAmount || 0).toLocaleString('en-IN')}`;
 
-    // Async push notifications to buyer and sellers
-    sendPushToUsers(
-      [String(req.user._id), ...sellerIds],
-      'Order placed',
-      `Order #${String(order._id).slice(-6).toUpperCase()} has been placed successfully.`,
-      { orderId: String(order._id), status: order.status }
-    ).catch((err) => console.error('[Push Error]', err.message));
+    // Notify buyer (in-app + mobile notification bar push)
+    notifyUsersAndSave({
+      recipients: [String(req.user._id)],
+      title: `Order Confirmed! #${shortId}`,
+      message: `Your wholesale order #${shortId} for ${totalStr} is placed. We will notify you as soon as it is packed and dispatched.`,
+      type: 'order',
+      channelId: 'orders',
+      metadata: { orderId: String(order._id), status: 'pending', screen: 'Orders' }
+    }).catch((err) => console.error('[Buyer Order Notification Error]', err.message));
+
+    // Notify sellers & admins of the new order
+    if (sellerIds.length > 0) {
+      notifyUsersAndSave({
+        recipients: sellerIds.filter((id) => id !== String(req.user._id)),
+        title: `New Wholesale Order #${shortId}`,
+        message: `${contactName} placed an order worth ${totalStr}. Tap to review & pack.`,
+        type: 'order',
+        channelId: 'orders',
+        metadata: { orderId: String(order._id), status: 'pending', screen: 'Orders' }
+      }).catch((err) => console.error('[Seller Order Notification Error]', err.message));
+    }
+
+    notifyUsersByRoles({
+      roles: ['admin'],
+      title: `New Order Received #${shortId}`,
+      message: `${contactName} placed a wholesale order worth ${totalStr}.`,
+      type: 'order',
+      channelId: 'orders',
+      excludeUserIds: [String(req.user._id), ...sellerIds],
+      metadata: { orderId: String(order._id), status: 'pending', screen: 'Orders' }
+    }).catch((err) => console.error('[Admin Order Notification Error]', err.message));
 
     // Async transactional order confirmation email to buyer
     if (req.user.email) {
@@ -254,15 +286,6 @@ export const placeOrder = async (req, res) => {
     // Async WhatsApp instant alert to Admin
     sendAdminNewOrderWhatsApp(order, req.user).catch((err) => console.error('[Admin WhatsApp Error]', err.message));
 
-    // Create in-app notification for the customer
-    createInAppNotification({
-      recipient: req.user._id,
-      title: 'Order Confirmed',
-      message: `Your wholesale order #${String(order._id).slice(-6).toUpperCase()} for ₹${order.totalAmount} has been placed.`,
-      type: 'order',
-      metadata: { orderId: String(order._id), status: 'pending' }
-    }).catch((err) => console.error('[InApp Notification Error]', err.message));
-
     return success(res, order, 'Order placed successfully', 201);
   } catch (error) {
     await session.abortTransaction();
@@ -279,7 +302,7 @@ export const computeOrderTotals = (order) => {
     (sum, it) => sum + (it.lineTotal !== undefined ? Number(it.lineTotal) : Number(it.quantity * it.unitPrice) || 0),
     0
   );
-  const deliveryFee = Number(order.deliveryFee) || 0;
+  const deliveryFee = activeItems.length === 0 ? 0 : Number(order.deliveryFee) || 0;
   const discount = Number(order.discount) || 0;
   const newTotal = Math.max(0, activeSubtotal + deliveryFee - discount);
   const amountPaid = Number(order.amountPaid) || 0;
@@ -405,11 +428,79 @@ export const getAllOrders = async (req, res) => {
   return success(res, orders, 'All orders fetched');
 };
 
+const buildOrderStatusCopy = (order, trackingLocation = '') => {
+  const shortId = String(order._id).slice(-6).toUpperCase();
+  const status = String(order.status || '').toLowerCase();
+  const etaDateStr = order.estimatedDeliveryDate
+    ? new Date(order.estimatedDeliveryDate).toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'short'
+      })
+    : '';
+  const etaPart = etaDateStr
+    ? ` Expected delivery: ${etaDateStr}${order.estimatedDeliverySlot ? ` (${order.estimatedDeliverySlot})` : ''}.`
+    : order.estimatedDeliverySlot
+    ? ` Delivery slot: ${order.estimatedDeliverySlot}.`
+    : '';
+  const locPart = trackingLocation ? ` Location: ${trackingLocation}.` : '';
+
+  if (status === 'confirmed' || status === 'processing') {
+    return {
+      type: 'order',
+      channelId: 'orders',
+      title: `Order Confirmed ✓ #${shortId}`,
+      message: `Your wholesale order #${shortId} has been confirmed and is being prepared at our warehouse.`
+    };
+  }
+  if (status === 'packed') {
+    return {
+      type: 'order',
+      channelId: 'orders',
+      title: `Order Packed 📦 #${shortId}`,
+      message: `Order #${shortId} is packed and ready for dispatch.${etaPart}`
+    };
+  }
+  if (status === 'shipped' || status === 'dispatched') {
+    return {
+      type: 'delivery',
+      channelId: 'delivery',
+      title: `Out for Delivery 🚚 #${shortId}`,
+      message: `Order #${shortId} has been dispatched and is on the way!${locPart}${etaPart}`
+    };
+  }
+  if (status === 'delivered') {
+    const dueText =
+      Number(order.amountDue || 0) > 0
+        ? ` Remaining balance ₹${Number(order.amountDue).toLocaleString('en-IN')} is due.`
+        : '';
+    return {
+      type: 'delivery',
+      channelId: 'delivery',
+      title: `Order Delivered! 🎉 #${shortId}`,
+      message: `Your wholesale order #${shortId} has been delivered successfully.${dueText}`
+    };
+  }
+
+  return {
+    type: 'order',
+    channelId: 'orders',
+    title: `Order #${shortId} ${status.toUpperCase()}`,
+    message: `Your wholesale order #${shortId} is now ${status}.${locPart}${etaPart}`
+  };
+};
+
 export const updateOrderStatus = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 
-  const { status, amountPaid, paymentStatus } = req.body;
+  const {
+    status,
+    amountPaid,
+    paymentStatus,
+    estimatedDeliveryDate,
+    estimatedDeliverySlot,
+    trackingLocation
+  } = req.body;
 
   try {
     const order = await Order.findById(req.params.id)
@@ -502,6 +593,16 @@ export const updateOrderStatus = async (req, res) => {
     computeOrderTotals(order);
     const currentTotal = order.totalAmount;
 
+    if (estimatedDeliveryDate !== undefined) {
+      order.estimatedDeliveryDate = estimatedDeliveryDate ? new Date(estimatedDeliveryDate) : null;
+    }
+    if (estimatedDeliverySlot !== undefined) {
+      order.estimatedDeliverySlot = String(estimatedDeliverySlot || '').trim();
+    }
+
+    const previousPaymentStatus = order.paymentStatus;
+    const previousAmountPaid = Number(order.amountPaid || 0);
+
     // Process Payment Updates
     const normPaymentStatus = String(paymentStatus || '').toUpperCase();
     const isPaymentUpdate = amountPaid !== undefined || ['DUE', 'PARTIALLY_PAID', 'PAID'].includes(normPaymentStatus);
@@ -539,15 +640,28 @@ export const updateOrderStatus = async (req, res) => {
     await order.save({ session });
     await session.commitTransaction();
 
+    const buyerId = String(order.buyer?._id || order.buyer);
+    const shortId = String(order._id).slice(-6).toUpperCase();
+    const paymentChanged =
+      order.paymentStatus !== previousPaymentStatus || Number(order.amountPaid || 0) > previousAmountPaid;
+
     // Trigger push & email notifications if status actually changed
     if (statusChanged) {
-      const statusTitle = `Order ${order.status.toUpperCase()}`;
-      sendPushToUsers(
-        [String(order.buyer?._id || order.buyer)],
-        statusTitle,
-        `Order #${String(order._id).slice(-6).toUpperCase()} is now ${order.status}.`,
-        { orderId: String(order._id), status: order.status }
-      ).catch((err) => console.error('[Push Error]', err.message));
+      const copy = buildOrderStatusCopy(order, String(trackingLocation || '').trim());
+
+      notifyUsersAndSave({
+        recipients: [buyerId],
+        title: copy.title,
+        message: copy.message,
+        type: copy.type,
+        channelId: copy.channelId,
+        metadata: {
+          orderId: String(order._id),
+          status: order.status,
+          screen: 'Orders',
+          trackingLocation: trackingLocation ? String(trackingLocation).trim() : null
+        }
+      }).catch((err) => console.error('[Order Status Notification Error]', err.message));
 
       const buyerEmail = order.buyer?.email || (typeof order.buyer === 'string' ? (await User.findById(order.buyer))?.email : null);
       const buyerName = order.buyer?.name || order.customerName;
@@ -563,15 +677,31 @@ export const updateOrderStatus = async (req, res) => {
 
       // Async WhatsApp notification on order status change
       sendOrderStatusUpdateWhatsApp(order, order.status).catch((err) => console.error('[Order Status WhatsApp Error]', err.message));
+    }
 
-      // Create in-app notification for the buyer
-      createInAppNotification({
-        recipient: order.buyer?._id || order.buyer,
-        title: `Order #${String(order._id).slice(-6).toUpperCase()} ${order.status.toUpperCase()}`,
-        message: `Your wholesale order status is now ${order.status}.`,
-        type: order.status === 'delivered' ? 'delivery' : 'order',
-        metadata: { orderId: String(order._id), status: order.status }
-      }).catch((err) => console.error('[InApp Notification Error]', err.message));
+    // Trigger payment notification whenever payment status/amount updates
+    if (paymentChanged && (order.paymentStatus === 'PAID' || order.paymentStatus === 'PARTIALLY_PAID')) {
+      const paidTitle =
+        order.paymentStatus === 'PAID'
+          ? `Payment Received ✅ #${shortId}`
+          : `Partial Payment Recorded #${shortId}`;
+      const paidMsg =
+        order.paymentStatus === 'PAID'
+          ? `Full payment of ₹${Number(order.totalAmount || 0).toLocaleString('en-IN')} confirmed for Order #${shortId}.`
+          : `₹${Number(order.amountPaid || 0).toLocaleString('en-IN')} received for Order #${shortId}. Remaining due: ₹${Number(order.amountDue || 0).toLocaleString('en-IN')}.`;
+
+      notifyUsersAndSave({
+        recipients: [buyerId],
+        title: paidTitle,
+        message: paidMsg,
+        type: 'payment',
+        channelId: 'payments',
+        metadata: {
+          orderId: String(order._id),
+          status: order.status,
+          screen: 'Orders'
+        }
+      }).catch((err) => console.error('[Payment Notification Error]', err.message));
     }
 
     return success(res, computeOrderTotals(order), 'Order updated successfully');
@@ -581,6 +711,81 @@ export const updateOrderStatus = async (req, res) => {
   } finally {
     session.endSession();
   }
+};
+
+export const updateOrderTracking = async (req, res) => {
+  const {
+    estimatedDeliveryDate,
+    estimatedDeliverySlot,
+    trackingLocation,
+    trackingNote,
+    title,
+    message
+  } = req.body;
+
+  const order = await Order.findById(req.params.id)
+    .populate('buyer', 'name email phone companyName')
+    .populate('items.product', 'imageUrl category unit packSize name price');
+
+  if (!order) {
+    return res.status(404).json({ success: false, message: 'Order not found' });
+  }
+
+  if (order.status === 'cancelled') {
+    return res.status(400).json({ success: false, message: 'Cannot send delivery updates for a cancelled order.' });
+  }
+
+  if (req.user.role === 'seller') {
+    const hasSellerItems = order.items.some((item) => String(item.seller) === String(req.user._id));
+    if (!hasSellerItems) {
+      return res.status(403).json({ success: false, message: 'Forbidden' });
+    }
+  }
+
+  if (estimatedDeliveryDate !== undefined) {
+    order.estimatedDeliveryDate = estimatedDeliveryDate ? new Date(estimatedDeliveryDate) : null;
+  }
+  if (estimatedDeliverySlot !== undefined) {
+    order.estimatedDeliverySlot = String(estimatedDeliverySlot || '').trim();
+  }
+
+  await order.save();
+
+  const shortId = String(order._id).slice(-6).toUpperCase();
+  const cleanLocation = String(trackingLocation || '').trim();
+  const cleanNote = String(trackingNote || message || '').trim();
+  const etaDateStr = order.estimatedDeliveryDate
+    ? new Date(order.estimatedDeliveryDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+    : '';
+  const etaSlotStr = order.estimatedDeliverySlot ? ` (${order.estimatedDeliverySlot})` : '';
+  const etaText = etaDateStr ? ` ETA: ${etaDateStr}${etaSlotStr}.` : order.estimatedDeliverySlot ? ` Slot: ${order.estimatedDeliverySlot}.` : '';
+
+  const notifTitle =
+    String(title || '').trim() ||
+    (cleanLocation ? `Delivery Update: ${cleanLocation} (#${shortId})` : `Live Delivery Update #${shortId}`);
+  const notifMessage =
+    cleanNote ||
+    (cleanLocation
+      ? `Your order #${shortId} is currently at ${cleanLocation}.${etaText}`
+      : `Delivery schedule updated for Order #${shortId}.${etaText}`);
+
+  const buyerId = String(order.buyer?._id || order.buyer);
+
+  notifyUsersAndSave({
+    recipients: [buyerId],
+    title: notifTitle,
+    message: notifMessage,
+    type: 'delivery',
+    channelId: 'delivery',
+    metadata: {
+      orderId: String(order._id),
+      status: order.status,
+      screen: 'Orders',
+      trackingLocation: cleanLocation || null
+    }
+  }).catch((err) => console.error('[Delivery Tracking Notification Error]', err.message));
+
+  return success(res, computeOrderTotals(order), 'Delivery update sent to buyer');
 };
 
 export const getBuyAgainProducts = async (req, res) => {
@@ -714,6 +919,7 @@ export const cancelOrder = async (req, res) => {
 
     const cancelDate = new Date();
     order.status = 'cancelled';
+    order.deliveryFee = 0;
     order.cancellationReason = cleanReason;
     order.cancelledBy = req.user._id;
     order.cancelledAt = cancelDate;
@@ -733,22 +939,14 @@ export const cancelOrder = async (req, res) => {
     const shortId = String(order._id).slice(-6).toUpperCase();
     const buyerId = String(order.buyer?._id || order.buyer);
 
-    // Create In-App Notification for customer
-    createInAppNotification({
-      recipient: buyerId,
-      title: 'Order Cancelled',
-      message: `Your order #${shortId} has been cancelled by the admin. Reason: ${cleanReason}`,
+    notifyUsersAndSave({
+      recipients: [buyerId],
+      title: `Order Cancelled #${shortId}`,
+      message: `Your order #${shortId} has been cancelled. Reason: ${cleanReason}`,
       type: 'order',
-      metadata: { orderId: String(order._id), status: 'cancelled', reason: cleanReason }
-    }).catch((err) => console.error('[InApp Notification Error]', err.message));
-
-    // Send Push Notification
-    sendPushToUsers(
-      [buyerId],
-      'Order Cancelled',
-      `Your order #${shortId} has been cancelled. Reason: ${cleanReason}`,
-      { orderId: String(order._id), status: 'cancelled' }
-    ).catch((err) => console.error('[Push Error]', err.message));
+      channelId: 'orders',
+      metadata: { orderId: String(order._id), status: 'cancelled', screen: 'Orders' }
+    }).catch((err) => console.error('[Order Cancel Notification Error]', err.message));
 
     return success(res, order, 'Order cancelled successfully');
   } catch (error) {
@@ -835,12 +1033,13 @@ export const cancelOrderItem = async (req, res) => {
       0
     );
     const discount = Number(order.discount) || 0;
-    const deliveryFee = Number(order.deliveryFee) || 0;
+    const deliveryFee = recalculateDeliveryFeeAfterCancellation(order, activeItems, newSubtotal);
     const newTotal = Math.max(0, newSubtotal + deliveryFee - discount);
     const amountPaid = Number(order.amountPaid) || 0;
     const newAmountDue = Math.max(0, newTotal - amountPaid);
 
     order.subtotal = newSubtotal;
+    order.deliveryFee = deliveryFee;
     order.totalAmount = newTotal;
     order.amountDue = newAmountDue;
 
@@ -875,28 +1074,18 @@ export const cancelOrderItem = async (req, res) => {
 
     const notifMessage = `${itemName} was cancelled because ${cleanReason}. ${formattedCancelledAmount} has been removed from your order total. Your revised order total is ${formattedNewTotal}.`;
 
-    // Create in-app notification
-    createInAppNotification({
-      recipient: buyerId,
-      title: 'Product Cancelled From Order',
+    notifyUsersAndSave({
+      recipients: [buyerId],
+      title: `Item Cancelled From Order #${shortId}`,
       message: notifMessage,
       type: 'order',
+      channelId: 'orders',
       metadata: {
         orderId: String(order._id),
-        itemId: String(targetItem._id || ''),
-        cancelledAmount: cancelledItemAmount,
-        revisedTotal: newTotal,
-        reason: cleanReason
+        status: order.status,
+        screen: 'Orders'
       }
-    }).catch((err) => console.error('[InApp Notification Error]', err.message));
-
-    // Send push notification
-    sendPushToUsers(
-      [buyerId],
-      'Product Cancelled From Order',
-      notifMessage,
-      { orderId: String(order._id), status: order.status, revisedTotal: newTotal }
-    ).catch((err) => console.error('[Push Error]', err.message));
+    }).catch((err) => console.error('[Cancel Item Notification Error]', err.message));
 
     return success(res, order, 'Order item cancelled and total updated successfully');
   } catch (error) {

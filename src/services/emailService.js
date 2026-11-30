@@ -294,6 +294,8 @@ export const renderOrderEmailHtml = ({
   orderId,
   orderDate,
   items,
+  subtotal,
+  deliveryFee = 0,
   totalAmount,
   status,
   shippingAddress,
@@ -302,6 +304,11 @@ export const renderOrderEmailHtml = ({
 }) => {
   const cfg = getStatusConfig(status);
   const formattedOrderId = String(orderId || '').slice(-6).toUpperCase();
+  const effectiveDeliveryFee = Number(deliveryFee || 0);
+  const effectiveSubtotal =
+    subtotal !== undefined && subtotal !== null
+      ? Number(subtotal)
+      : Math.max(0, Number(totalAmount || 0) - effectiveDeliveryFee);
 
   const itemsHtml = (items || [])
     .map(
@@ -357,8 +364,16 @@ export const renderOrderEmailHtml = ({
               <table border="0" cellpadding="0" cellspacing="0" width="100%">
                 ${itemsHtml}
                 <tr>
-                  <td style="padding: 14px 0 0 0; font-weight: 800; color: #0f172a; font-size: 15px;">Total Amount:</td>
-                  <td style="padding: 14px 0 0 0; text-align: right; font-weight: 900; color: #1d4ed8; font-size: 17px;">${formatCurrency(totalAmount)}</td>
+                  <td style="padding: 12px 0 4px 0; color: #64748b; font-size: 13px;">Items Subtotal:</td>
+                  <td style="padding: 12px 0 4px 0; text-align: right; font-weight: 700; color: #0f172a; font-size: 13px;">${formatCurrency(effectiveSubtotal)}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 4px 0 8px 0; color: #64748b; font-size: 13px;">Delivery Charges:</td>
+                  <td style="padding: 4px 0 8px 0; text-align: right; font-weight: 700; color: ${effectiveDeliveryFee > 0 ? '#0f172a' : '#16a34a'}; font-size: 13px;">${effectiveDeliveryFee > 0 ? formatCurrency(effectiveDeliveryFee) : 'FREE'}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 12px 0 0 0; border-top: 1px solid #e2e8f0; font-weight: 800; color: #0f172a; font-size: 15px;">Total Amount:</td>
+                  <td style="padding: 12px 0 0 0; border-top: 1px solid #e2e8f0; text-align: right; font-weight: 900; color: #1d4ed8; font-size: 17px;">${formatCurrency(totalAmount)}</td>
                 </tr>
               </table>
               <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid #e2e8f0;">
@@ -390,6 +405,8 @@ export const renderOrderEmailText = ({
   orderId,
   orderDate,
   items,
+  subtotal,
+  deliveryFee = 0,
   totalAmount,
   status,
   shippingAddress,
@@ -398,6 +415,11 @@ export const renderOrderEmailText = ({
 }) => {
   const cfg = getStatusConfig(status);
   const formattedOrderId = String(orderId || '').slice(-6).toUpperCase();
+  const effectiveDeliveryFee = Number(deliveryFee || 0);
+  const effectiveSubtotal =
+    subtotal !== undefined && subtotal !== null
+      ? Number(subtotal)
+      : Math.max(0, Number(totalAmount || 0) - effectiveDeliveryFee);
   const itemList = (items || [])
     .map((i) => `- ${i.name} x ${i.quantity} @ ${formatCurrency(i.unitPrice)} = ${formatCurrency(i.lineTotal || i.unitPrice * i.quantity)}`)
     .join('\n');
@@ -414,6 +436,8 @@ ${cfg.subtext}
 
 ORDER SUMMARY:
 Order Date: ${new Date(orderDate).toLocaleDateString()}
+Subtotal: ${formatCurrency(effectiveSubtotal)}
+Delivery Charges: ${effectiveDeliveryFee > 0 ? formatCurrency(effectiveDeliveryFee) : 'FREE'}
 Grand Total: ${formatCurrency(totalAmount)}
 
 ITEMS:
@@ -442,6 +466,8 @@ export const sendOrderEmailNotification = async ({ recipientEmail, customerName,
     orderId: order._id,
     orderDate: order.createdAt || new Date(),
     items: order.items || [],
+    subtotal: order.subtotal,
+    deliveryFee: order.deliveryFee || 0,
     totalAmount: order.totalAmount || 0,
     status: status || order.status || 'pending',
     shippingAddress: order.shippingAddress,
@@ -598,8 +624,8 @@ export const sendAdminNewOrderNotification = async ({ order, buyer }) => {
         <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 20px;">
           <h3 style="margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; color: #475569;">Payment Summary</h3>
           <table width="100%" cellpadding="4" cellspacing="0" style="font-size: 13px;">
-            <tr><td style="color: #64748b;">Subtotal:</td><td style="text-align: right; color: #0f172a; font-weight: 600;">${formatCurrency(order.subtotal || totalAmount)}</td></tr>
-            <tr><td style="color: #64748b;">Delivery Charges:</td><td style="text-align: right; color: #16a34a; font-weight: 600;">${order.deliveryFee ? formatCurrency(order.deliveryFee) : 'FREE'}</td></tr>
+            <tr><td style="color: #64748b;">Subtotal:</td><td style="text-align: right; color: #0f172a; font-weight: 600;">${formatCurrency(order.subtotal ?? totalAmount)}</td></tr>
+            <tr><td style="color: #64748b;">Delivery Charges:</td><td style="text-align: right; color: ${order.deliveryFee ? '#0f172a' : '#16a34a'}; font-weight: 600;">${order.deliveryFee ? formatCurrency(order.deliveryFee) : 'FREE'}</td></tr>
             <tr><td style="color: #64748b;">Amount Paid:</td><td style="text-align: right; color: #16a34a; font-weight: 600;">${formatCurrency(amountPaid)}</td></tr>
             <tr><td style="color: #64748b;">Amount Due:</td><td style="text-align: right; color: #dc2626; font-weight: 600;">${formatCurrency(amountDue)}</td></tr>
             <tr style="border-top: 1px solid #cbd5e1;"><td style="color: #0f172a; font-weight: 800; font-size: 14px; padding-top: 8px;">Total Order Amount:</td><td style="text-align: right; color: #0284c7; font-weight: 800; font-size: 16px; padding-top: 8px;">${formatCurrency(totalAmount)}</td></tr>
@@ -654,7 +680,7 @@ ${itemsText}
 --------------------------------
 
 Subtotal:
-${formatCurrency(order.subtotal || totalAmount)}
+${formatCurrency(order.subtotal ?? totalAmount)}
 
 Delivery Fee:
 ${order.deliveryFee ? formatCurrency(order.deliveryFee) : 'FREE'}

@@ -20,14 +20,17 @@ const notificationSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['order', 'payment', 'delivery', 'stock', 'reorder', 'system'],
+      enum: ['order', 'payment', 'delivery', 'offer', 'stock', 'reorder', 'chat', 'system'],
       default: 'system',
       index: true
     },
     metadata: {
       orderId: { type: String, default: null },
       productId: { type: String, default: null },
-      status: { type: String, default: null }
+      category: { type: String, default: null },
+      status: { type: String, default: null },
+      screen: { type: String, default: null },
+      trackingLocation: { type: String, default: null }
     },
     isRead: {
       type: Boolean,

@@ -1,5 +1,6 @@
 import { Conversation } from '../models/Conversation.js';
 import { Order } from '../models/Order.js';
+import { notifyUsersAndSave, notifyUsersByRoles } from '../services/pushNotificationService.js';
 import { success } from '../utils/apiResponse.js';
 
 const resolveSellerId = (order) => {
@@ -63,6 +64,41 @@ export const sendConversationMessage = async (req, res) => {
     .populate('buyer', 'name companyName email')
     .populate('seller', 'name companyName email')
     .populate('messages.sender', 'name role');
+
+  const shortId = String(order._id).slice(-6).toUpperCase();
+  const preview = String(text).trim().slice(0, 90);
+  const senderLabel = req.user.name || (req.user.role === 'buyer' ? 'Buyer' : 'Support');
+
+  if (req.user.role === 'buyer') {
+    if (sellerId) {
+      notifyUsersAndSave({
+        recipients: [sellerId],
+        title: `New Message on Order #${shortId}`,
+        message: `${senderLabel}: ${preview}`,
+        type: 'chat',
+        channelId: 'chat',
+        metadata: { orderId: String(order._id), screen: 'Chat' }
+      }).catch((err) => console.error('[Chat Seller Push Error]:', err.message));
+    }
+    notifyUsersByRoles({
+      roles: ['admin'],
+      title: `Buyer Message on Order #${shortId}`,
+      message: `${senderLabel}: ${preview}`,
+      type: 'chat',
+      channelId: 'chat',
+      excludeUserIds: sellerId ? [sellerId] : [],
+      metadata: { orderId: String(order._id), screen: 'Chat' }
+    }).catch((err) => console.error('[Chat Admin Push Error]:', err.message));
+  } else {
+    notifyUsersAndSave({
+      recipients: [String(order.buyer)],
+      title: `Support Reply on Order #${shortId}`,
+      message: `${senderLabel}: ${preview}`,
+      type: 'chat',
+      channelId: 'chat',
+      metadata: { orderId: String(order._id), screen: 'Chat' }
+    }).catch((err) => console.error('[Chat Buyer Push Error]:', err.message));
+  }
 
   return success(res, conversation, 'Message sent', 201);
 };

@@ -104,6 +104,8 @@ const buildAdminOrderAlert = (order, buyer = {}) => {
     `📞 *Phone:* +${formatPhoneWithCountryCode(buyerPhone)}\n\n` +
     `📋 *ITEMS TO PACK:*\n` +
     `${itemsList}\n\n` +
+    `💵 *Subtotal:* ₹${Number(order.subtotal ?? order.totalAmount ?? 0).toLocaleString('en-IN')}\n` +
+    (order.deliveryFee ? `🚚 *Delivery Fee:* ₹${Number(order.deliveryFee).toLocaleString('en-IN')}\n` : `🚚 *Delivery:* FREE\n`) +
     `💰 *Total Bill:* *₹${Number(order.totalAmount || 0).toLocaleString('en-IN')}*\n` +
     `💳 *Payment Status:* ${order.paymentStatus || 'DUE'}\n\n` +
     `📍 *Deliver To:*\n${addressStr}\n` +
